@@ -7,7 +7,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class Conversation {
-    private static final int KEEP_VISIBLE = 100;
+    static final int KEEP_VISIBLE = 100;
 
     private JSONArray transcript;
     private JSONArray context;

@@ -21,6 +21,16 @@ These controls apply across all presets. Tap **Save settings** to apply changes.
 - **Listening timeout** stops hands-free without sending if no speech begins within 12 seconds by default. Choose a preset or enter 1–600 seconds.
 - **Text size** adjusts app text from 80% to 150% in 10% steps. At 100% it follows Android’s text size. System menus and dialogs retain their own sizing.
 
+## Encrypted backup
+
+Open **Settings → Encrypted backup → Export backup**. Enter and confirm a unique password of at least 12 characters, then choose a location in Android’s file picker. Keep the password somewhere safe. The app cannot recover it.
+
+The `.openchat` file includes the settings and API key currently shown, all ten named or empty slots, saved chat history, model context, continuity capsules and the unsent draft. Export includes edits on screen without saving them locally. The app retains up to 100 visible messages. Temporary recordings and playback files are excluded.
+
+To move between devices or between OpenChat Preview and Voice, select **Import backup**, choose the file, enter the password and check the slot and message counts. **Replace and restore** replaces all settings, the API key, all slots, conversation and draft. Empty slots in the backup clear corresponding slots. Export your current data first if you want to keep it. The restored draft returns to the message field without sending.
+
+The app encrypts the file locally before opening the save picker. Version 1 uses AES-256-GCM with a fresh 12-byte nonce, a 16-byte tag and an authenticated header. PBKDF2-HMAC-SHA256 derives the key from the password with 600,000 iterations and a fresh 16-byte salt. The backup password is never saved. On restore the app encrypts the API key with the destination Android Keystore. Backup payloads are limited to 8 MiB. The selected storage provider receives the encrypted file.
+
 ## Conversation summary
 
 Open **Settings → Conversation summary** to change automatic compaction. The default threshold is 25 messages. The app checks before each reply and compacts when the existing history sent to the model exceeds that threshold. Your messages and assistant replies each count once.

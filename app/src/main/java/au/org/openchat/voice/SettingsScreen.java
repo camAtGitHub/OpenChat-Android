@@ -2,6 +2,7 @@ package au.org.openchat.voice;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -36,6 +37,8 @@ import org.json.JSONObject;
 final class SettingsScreen {
     static final int METER_PERMISSION = 18;
     private final CaptureSettings captureSettings;
+    private final BackupControls backups;
+    private boolean foreground = true;
     private final Ui.Stepper temperature;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -64,7 +67,7 @@ final class SettingsScreen {
     SettingsScreen(Activity activity, Ui ui, Router router, ExecutorService workers,
             ExecutorService microphone, AppStore store,
             Config config, String apiKey, BiConsumer<Config, String> saved, Runnable back,
-            Consumer<String> preview) {
+            Consumer<String> preview, String draft, Consumer<Backup> restored) {
         this.activity = activity;
         this.ui = ui;
         this.router = router;
@@ -163,6 +166,15 @@ final class SettingsScreen {
         scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> captureSettings.updateMeter());
         scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> captureSettings.updateMeter());
 
+        section("Encrypted backup");
+        help("Includes the settings shown here, OpenRouter key, all ten slots, saved chat, summaries and draft. "
+                + "Exporting won’t save your edits on this device.");
+        backups = new BackupControls(activity, ui, page, workers, store, this::setSaving, restored, () -> {
+            JSONObject settings = captureSettings.save(currentSettings());
+            String token = currentKey();
+            return () -> store.snapshot(settings, token, draft);
+        });
+
         feedback = ui.text("", 14, Ui.MUTED);
         feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         feedback.setVisibility(View.GONE);
@@ -181,12 +193,20 @@ final class SettingsScreen {
     View view() { return scroll; }
     boolean saving() { return saving; }
 
-    void setForeground(boolean active) { captureSettings.setForeground(active && !closing); }
+    void documentResult(int requestCode, int resultCode, Intent data) {
+        backups.onResult(requestCode, resultCode, data);
+    }
+
+    void setForeground(boolean active) {
+        foreground = active;
+        captureSettings.setForeground(active && !closing && !saving);
+    }
     void meterPermissionResult() { captureSettings.permissionResult(); }
 
     void close() {
         captureSettings.setForeground(false);
         closing = true;
+        backups.close();
         scope.cancel();
         if (picker != null) picker.dismiss();
     }
@@ -540,6 +560,8 @@ final class SettingsScreen {
 
     private void setSaving(boolean saving) {
         this.saving = saving;
+        backups.setEnabled(!saving);
+        captureSettings.setForeground(foreground && !closing && !saving);
         backButton.setEnabled(!saving);
         saveButton.setEnabled(!saving);
         previewButton.setEnabled(!saving);

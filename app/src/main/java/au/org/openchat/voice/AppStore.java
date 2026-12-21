@@ -9,6 +9,8 @@ import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -67,6 +69,44 @@ final class AppStore {
             throw new IllegalStateException("Couldn't apply the preset settings.");
         }
         return new Config(merged);
+    }
+
+    Backup snapshot(JSONObject settings, String token, String draft) throws Exception {
+        // Don't silently omit a saved key if the device could not decrypt it at startup.
+        if (token.isEmpty() && prefs.contains("encrypted_key")) apiKey();
+        SettingsPreset[] slots = new SettingsPreset[SettingsPreset.SLOT_COUNT];
+        for (int i = 0; i < slots.length; i++) slots[i] = preset(i + 1);
+        return new Backup(settings, token, slots, conversation(), draft);
+    }
+
+    void restore(Backup backup) throws Exception {
+        // Rewrap the portable key before touching preferences. The source device's
+        // Keystore key is never needed here.
+        String encrypted = encryptApiKey(backup.apiKey);
+        Map<String, String> next = new LinkedHashMap<>();
+        next.put("encrypted_key", encrypted.isEmpty() ? null : encrypted);
+        next.put("config", backup.config.toString());
+        next.put("conversation", backup.conversation.encode());
+        for (int i = 0; i < backup.slots.length; i++) {
+            SettingsPreset slot = backup.slots[i];
+            next.put(SettingsPreset.preferenceKey(i + 1), slot == null ? null : slot.encode());
+        }
+        Map<String, String> previous = new LinkedHashMap<>();
+        for (String key : next.keySet()) previous.put(key, prefs.getString(key, null));
+        if (!commit(next)) {
+            // A failed disk write can still update SharedPreferences' in-memory map.
+            commit(previous);
+            throw new IllegalStateException("Could not save restored settings.");
+        }
+    }
+
+    private boolean commit(Map<String, String> entries) {
+        SharedPreferences.Editor editor = prefs.edit();
+        for (Map.Entry<String, String> entry : entries.entrySet()) {
+            if (entry.getValue() == null) editor.remove(entry.getKey());
+            else editor.putString(entry.getKey(), entry.getValue());
+        }
+        return editor.commit();
     }
 
     private static String decryptApiKey(String stored) throws Exception {

@@ -3,6 +3,7 @@ package au.org.openchat.voice;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.os.Build;
@@ -217,9 +218,24 @@ public final class MainActivity extends Activity {
                     apiKey = key;
                     setStatus("", false);
                     showChat();
-                }, this::showChat, this::speak);
+                }, this::showChat, this::speak, draft, backup -> {
+                    config = new Config(backup.config);
+                    apiKey = backup.apiKey;
+                    conversation = backup.conversation;
+                    draft = backup.draft;
+                    setStatus("Backup restored.", false);
+                    showChat();
+                });
         root.removeAllViews();
         root.addView(settings.view(), new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (settings != null) settings.documentResult(requestCode, resultCode, data);
+        else if (BackupControls.handles(requestCode)) {
+            setStatus("Backup interrupted. Please try again in Settings.", true);
+        }
     }
 
     private void renderHistory() {

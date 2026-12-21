@@ -55,6 +55,7 @@ public final class SmokeTest {
         checkEllipses();
         checkSpeechQueue();
         checkPreset();
+        BackupTest.run();
 
         AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
         AtomicReference<JSONArray> compaction = new AtomicReference<>();
