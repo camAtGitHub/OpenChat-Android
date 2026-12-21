@@ -1,6 +1,8 @@
 package au.org.openchat.voice;
 
 import java.io.BufferedReader;
+import java.io.FilterOutputStream;
+import java.util.Base64;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -75,12 +77,29 @@ final class Router {
     Router(String base) { this.base = base; }
 
     String transcribe(RequestScope scope, String key, String model, String language,
-            String audioBase64) throws IOException, JSONException {
-        JSONObject payload = new JSONObject()
-                .put("model", model)
-                .put("input_audio", new JSONObject().put("data", audioBase64).put("format", "wav"));
-        if (!language.isEmpty()) payload.put("language", language);
-        JSONObject result = json(scope, key, "/audio/transcriptions", payload);
+            Wav wave) throws IOException, JSONException {
+        JSONObject metadata = new JSONObject().put("model", model);
+        if (!language.isEmpty()) metadata.put("language", language);
+        // Stream Base64 directly into the JSON string instead of making several full-size copies.
+        String fields = metadata.toString();
+        byte[] prefix = (fields.substring(0, fields.length() - 1)
+                + ",\"input_audio\":{\"format\":\"wav\",\"data\":\"").getBytes(StandardCharsets.UTF_8);
+        byte[] suffix = "\"}}".getBytes(StandardCharsets.UTF_8);
+        int length = prefix.length + 4 * ((wave.byteLength() + 2) / 3) + suffix.length;
+        JSONObject result = send(scope, key, "/audio/transcriptions", length, output -> {
+            output.write(prefix);
+            // Closing the encoder flushes its padding. Keep the connection open for the suffix.
+            try (OutputStream encoded = Base64.getEncoder().wrap(new FilterOutputStream(output) {
+                @Override public void write(byte[] bytes, int start, int count) throws IOException {
+                    scope.check();
+                    out.write(bytes, start, count);
+                }
+                @Override public void close() {}
+            })) {
+                wave.writeTo(encoded);
+            }
+            output.write(suffix);
+        }, "application/json", Router::readJson);
         if (!(result.opt("text") instanceof String)) {
             throw new IOException("OpenRouter returned no transcript.");
         }
@@ -88,9 +107,10 @@ final class Router {
     }
 
     String chat(RequestScope scope, String key, String model, String provider, JSONArray messages,
-            boolean stream, TextDelta delta) throws IOException, JSONException {
+            boolean stream, int temperatureTenths, TextDelta delta) throws IOException, JSONException {
         JSONObject payload = new JSONObject().put("model", model)
                 .put("messages", messages).put("stream", stream);
+        if (temperatureTenths != Config.MODEL_DEFAULT) payload.put("temperature", temperatureTenths / 10.0);
         route(payload, provider);
         return request(scope, key, "/chat/completions", payload,
                 stream ? "text/event-stream" : "application/json", (input, type) -> {
@@ -198,14 +218,25 @@ final class Router {
 
     private JSONObject json(RequestScope scope, String key, String path, JSONObject payload)
             throws IOException, JSONException {
-        return request(scope, key, path, payload, "application/json", (input, type) -> {
-            JSONObject response = new JSONObject(readText(input, 12_000_000));
-            checkError(response);
-            return response;
-        });
+        return request(scope, key, path, payload, "application/json", Router::readJson);
     }
 
+    private static JSONObject readJson(InputStream input, String type) throws IOException, JSONException {
+        JSONObject response = new JSONObject(readText(input, 12_000_000));
+        checkError(response);
+        return response;
+    }
+
+    private interface Upload { void write(OutputStream output) throws IOException; }
+
     private <T> T request(RequestScope scope, String key, String path, JSONObject payload,
+            String accept, Body<T> body) throws IOException, JSONException {
+        if (payload == null) return send(scope, key, path, 0, null, accept, body);
+        byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+        return send(scope, key, path, bytes.length, output -> output.write(bytes), accept, body);
+    }
+
+    private <T> T send(RequestScope scope, String key, String path, int length, Upload upload,
             String accept, Body<T> body) throws IOException, JSONException {
         scope.check();
         HttpURLConnection connection = (HttpURLConnection) new URL(base + path).openConnection();
@@ -217,14 +248,13 @@ final class Router {
             connection.setReadTimeout(60_000);
             connection.setRequestProperty("Accept", accept);
             if (!key.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + key);
-            if (payload != null) {
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+            if (upload != null) {
                 connection.setRequestMethod("POST");
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
-                connection.setFixedLengthStreamingMode(bytes.length);
+                connection.setFixedLengthStreamingMode(length);
                 try (OutputStream output = connection.getOutputStream()) {
-                    output.write(bytes);
+                    upload.write(output);
                 }
             }
             int status = connection.getResponseCode();

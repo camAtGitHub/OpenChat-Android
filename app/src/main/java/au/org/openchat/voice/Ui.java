@@ -1,6 +1,7 @@
 package au.org.openchat.voice;
 
 import android.app.Activity;
+import java.util.function.IntFunction;
 import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -22,6 +23,9 @@ final class Ui {
     static final int ERROR = 0xffffb09f;
 
     private final Activity activity;
+    int textPercent = 100;
+    float sp(int size) { return size * textPercent / 100f; }
+
     Ui(Activity activity) { this.activity = activity; }
 
     int dp(int value) { return Math.round(value * activity.getResources().getDisplayMetrics().density); }
@@ -43,7 +47,7 @@ final class Ui {
         TextView text = new TextView(activity);
         text.setText(value);
         text.setTextColor(colour);
-        text.setTextSize(size);
+        text.setTextSize(sp(size));
         return text;
     }
 
@@ -57,7 +61,7 @@ final class Ui {
         Button button = new Button(activity);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextSize(14);
+        button.setTextSize(sp(14));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
         button.setMinHeight(dp(48));
@@ -76,7 +80,7 @@ final class Ui {
 
     EditText input(String hint, int type, String value) {
         EditText edit = new EditText(activity);
-        edit.setTextSize(16);
+        edit.setTextSize(sp(16));
         edit.setTextColor(TEXT);
         edit.setHintTextColor(MUTED);
         edit.setHint(hint);
@@ -86,6 +90,52 @@ final class Ui {
         edit.setMinHeight(dp(48));
         edit.setPadding(dp(13), dp(10), dp(13), dp(10));
         return edit;
+    }
+
+    final class Stepper {
+        int value;
+        Runnable onChange;
+
+        Stepper(LinearLayout parent, String name, int initial, int min, int max, int step,
+                int defaultValue, IntFunction<String> format) {
+            value = initial;
+            parent.addView(text(name, 14, MUTED), spaced(-1, -2, 0, 12, 0, 4));
+            LinearLayout controls = row();
+            Button minus = button("−", false, () -> {});
+            Button plus = button("+", false, () -> {});
+            Button reset = button("Reset", false, () -> {});
+            TextView display = title("", 16, TEXT);
+            display.setGravity(Gravity.CENTER);
+            display.setAccessibilityLiveRegion(TextView.ACCESSIBILITY_LIVE_REGION_POLITE);
+            minus.setContentDescription("Decrease " + name);
+            plus.setContentDescription("Increase " + name);
+            reset.setContentDescription("Reset " + name);
+            controls.addView(minus, spaced(dp(48), -2, 0, 0, 0, 0));
+            controls.addView(display, new LinearLayout.LayoutParams(0, -2, 1));
+            controls.addView(plus, spaced(dp(48), -2, 0, 0, 0, 0));
+            controls.addView(reset, spaced(-2, -2, 8, 0, 0, 0));
+            parent.addView(controls);
+            Runnable refresh = () -> {
+                display.setText(format.apply(value));
+                minus.setEnabled(value > min || value == Config.MODEL_DEFAULT);
+                plus.setEnabled(value < max);
+                reset.setEnabled(value != defaultValue);
+                if (onChange != null) onChange.run();
+            };
+            minus.setOnClickListener(v -> {
+                value = value == Config.MODEL_DEFAULT ? 10 : Math.max(min, (value - 1) / step * step);
+                refresh.run();
+            });
+            plus.setOnClickListener(v -> {
+                value = value == Config.MODEL_DEFAULT ? 10 : Math.min(max, (value / step + 1) * step);
+                refresh.run();
+            });
+            reset.setOnClickListener(v -> {
+                value = defaultValue;
+                refresh.run();
+            });
+            refresh.run();
+        }
     }
 
     GradientDrawable rounded(int colour, int radius) {

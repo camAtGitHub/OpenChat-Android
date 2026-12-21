@@ -61,10 +61,12 @@ final class AppStore {
         }
     }
 
-    void activatePreset(SettingsPreset preset) {
-        if (!prefs.edit().putString("config", preset.settings.toString()).commit()) {
+    Config activatePreset(SettingsPreset preset) throws JSONException {
+        JSONObject merged = preset.applyTo(new JSONObject(prefs.getString("config", "{}")));
+        if (!prefs.edit().putString("config", merged.toString()).commit()) {
             throw new IllegalStateException("Couldn't apply the preset settings.");
         }
+        return new Config(merged);
     }
 
     private static String decryptApiKey(String stored) throws Exception {

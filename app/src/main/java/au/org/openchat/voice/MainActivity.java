@@ -11,7 +11,6 @@ import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -37,6 +36,8 @@ public final class MainActivity extends Activity {
     private static final int MIC_PERMISSION = 17;
 
     private final ExecutorService workers = Executors.newCachedThreadPool();
+    // Serialize AudioRecord owners so a closing meter never races the next recording.
+    private final ExecutorService microphone = Executors.newSingleThreadExecutor();
     private final Router router = new Router();
 
     private AppStore store;
@@ -55,6 +56,7 @@ public final class MainActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout messages;
     private TextView statusView, placeholder;
+    private RecordingRing ring;
     private EditText composer;
     private Button recordButton, sendButton, handsButton, stopButton, replayButton, settingsButton, clearButton;
     private SettingsScreen settings;
@@ -91,16 +93,19 @@ public final class MainActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         foreground = true;
+        if (settings != null) settings.setForeground(true);
     }
 
     @Override protected void onStop() {
         foreground = false;
+        if (settings != null) settings.setForeground(false);
         cancelWork(false);
         super.onStop();
     }
 
     @Override protected void onDestroy() {
         if (settings != null) settings.close();
+        microphone.shutdownNow();
         workers.shutdownNow();
         super.onDestroy();
     }
@@ -116,6 +121,7 @@ public final class MainActivity extends Activity {
     private void showChat() {
         if (settings != null) settings.close();
         settings = null;
+        ui.textPercent = config.textPercent;
         root.removeAllViews();
         LinearLayout page = ui.column();
         page.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(10));
@@ -142,7 +148,11 @@ public final class MainActivity extends Activity {
         statusView.setGravity(Gravity.CENTER_VERTICAL);
         statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         statusView.setTextIsSelectable(true);
-        page.addView(statusView, ui.spaced(MATCH, WRAP, 0, 3, 0, 5));
+        LinearLayout statusRow = ui.row();
+        ring = new RecordingRing(this);
+        statusRow.addView(ring, ui.spaced(ui.dp(28), ui.dp(28), 0, 0, 8, 0));
+        statusRow.addView(statusView, new LinearLayout.LayoutParams(0, WRAP, 1));
+        page.addView(statusRow, ui.spaced(MATCH, WRAP, 0, 3, 0, 5));
 
         LinearLayout inputRow = ui.row();
         inputRow.setGravity(Gravity.BOTTOM);
@@ -201,7 +211,7 @@ public final class MainActivity extends Activity {
 
     private void showSettings() {
         hideKeyboard();
-        settings = new SettingsScreen(this, ui, router, workers, store, config, apiKey,
+        settings = new SettingsScreen(this, ui, router, workers, microphone, store, config, apiKey,
                 (next, key) -> {
                     config = next;
                     apiKey = key;
@@ -225,9 +235,39 @@ public final class MainActivity extends Activity {
         }
         for (int i = 0; i < transcript.length(); i++) {
             JSONObject item = transcript.optJSONObject(i);
+            if (item != null && item.has("capsule")) addCapsule(item.optString("capsule"), -1);
             if (item != null) addMessage("user".equals(item.optString("role")), item.optString("content"));
         }
         scrollDown();
+    }
+
+    private void addCapsule(String capsule, int index) {
+        LinearLayout section = ui.column();
+        LinearLayout toggle = ui.row();
+        toggle.setMinimumHeight(ui.dp(48));
+        toggle.setFocusable(true);
+        TextView label = ui.text("Summary  ›", 13, Ui.MUTED);
+        TextView detail = ui.text(capsule, 14, Ui.TEXT);
+        detail.setTextIsSelectable(true);
+        detail.setBackground(ui.rounded(Ui.PANEL, 12));
+        detail.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
+        detail.setVisibility(View.GONE);
+        for (int i = 0; i < 2; i++) {
+            View line = new View(this);
+            line.setBackgroundColor(Ui.USER);
+            toggle.addView(line, new LinearLayout.LayoutParams(0, ui.dp(1), 1));
+            if (i == 0) toggle.addView(label, ui.spaced(WRAP, WRAP, 12, 0, 12, 0));
+        }
+        toggle.setContentDescription("Show conversation summary");
+        toggle.setOnClickListener(v -> {
+            boolean show = detail.getVisibility() == View.GONE;
+            detail.setVisibility(show ? View.VISIBLE : View.GONE);
+            label.setText(show ? "Summary  ⌄" : "Summary  ›");
+            v.setContentDescription(show ? "Hide conversation summary" : "Show conversation summary");
+        });
+        section.addView(toggle, new LinearLayout.LayoutParams(MATCH, WRAP));
+        section.addView(detail, ui.spaced(MATCH, WRAP, 0, 0, 0, 10));
+        messages.addView(section, index, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
 
     private TextView addMessage(boolean user, String text) {
@@ -260,6 +300,7 @@ public final class MainActivity extends Activity {
 
     private void refreshControls() {
         if (settings != null || statusView == null) return;
+        if (capture == null) ring.setVisibility(View.GONE);
         boolean busy = active != null || capture != null;
         statusView.setText(status.isEmpty() ? (apiKey.isEmpty() ? "Setup required" : "Ready") : status);
         statusView.setTextColor(errorStatus ? Ui.ERROR : Ui.MUTED);
@@ -318,6 +359,10 @@ public final class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
+        if (code == SettingsScreen.METER_PERMISSION) {
+            if (settings != null) settings.meterPermissionResult();
+            return;
+        }
         if (code != MIC_PERMISSION) return;
         permissionPending = false;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
@@ -330,7 +375,7 @@ public final class MainActivity extends Activity {
 
     private void beginVoice(boolean continuous) {
         handsFree = continuous;
-        if (handsFree) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         startCapture();
     }
 
@@ -339,19 +384,27 @@ public final class MainActivity extends Activity {
         MicCapture mic = new MicCapture();
         capture = mic;
         boolean autoStop = handsFree;
-        int pause = config.pauseMs;
+        Config selected = config;
         setStatus("Opening microphone…", false);
-        workers.execute(() -> mic.record(autoStop, pause, new MicCapture.Listener() {
+        microphone.execute(() -> mic.record(autoStop, selected, new MicCapture.Listener() {
             @Override public void ready() {
                 runOnUiThread(() -> {
                     if (capture == mic && !mic.finishing()) setStatus(autoStop ? "Listening… Speak when ready."
                             : "Recording… Tap Send audio when you finish.", false);
                 });
             }
-            @Override public void finished(byte[] wave, String message) {
+            @Override public void progress(float remaining) {
+                runOnUiThread(() -> {
+                    if (capture != mic || mic.finishing()) return;
+                    if (autoStop && ring.getVisibility() != View.VISIBLE) setStatus("Recording…", false);
+                    ring.update(remaining);
+                });
+            }
+            @Override public void finished(Wav wave, String message) {
                 runOnUiThread(() -> {
                     if (capture != mic) return;
                     capture = null;
+                    if (!handsFree) getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     if (wave == null) {
                         stopHandsFree();
                         setStatus(message, message.startsWith("Microphone"));
@@ -363,7 +416,7 @@ public final class MainActivity extends Activity {
         }));
     }
 
-    private void transcribe(byte[] wave) {
+    private void transcribe(Wav wave) {
         Turn turn = new Turn();
         active = turn;
         Config selected = config;
@@ -371,8 +424,7 @@ public final class MainActivity extends Activity {
         setStatus("Transcribing…", false);
         workers.execute(() -> {
             try {
-                String transcript = router.transcribe(turn.scope, key, selected.sttModel, selected.language,
-                        Base64.encodeToString(wave, Base64.NO_WRAP));
+                String transcript = router.transcribe(turn.scope, key, selected.sttModel, selected.language, wave);
                 runOnUiThread(() -> {
                     if (active != turn) return;
                     if (transcript.isEmpty()) {
@@ -405,7 +457,7 @@ public final class MainActivity extends Activity {
                 StringBuilder partial = new StringBuilder();
                 long[] lastPaint = {0};
                 String reply = router.chat(turn.scope, key, selected.chatModel, selected.chatRoute,
-                        prepared.messages, true, delta -> {
+                        prepared.messages, true, selected.temperatureTenths, delta -> {
                             partial.append(delta);
                             if (chunks != null) chunks.append(delta);
                             long now = SystemClock.uptimeMillis();
@@ -432,6 +484,7 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     store.saveConversation(history);
+                    if (prepared.compacted) addCapsule(prepared.summary, messages.getChildCount() - 2);
                     response.setText(reply);
                     scrollDown();
                     turn.chatDone = true;

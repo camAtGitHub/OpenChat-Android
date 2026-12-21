@@ -19,6 +19,17 @@ output="$project_dir/build"
 scratch=$(mktemp -d "$project_dir/.build.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$output" "$scratch/classes" "$scratch/dex"
+manifest=app/src/main/AndroidManifest.xml
+apk="$output/OpenChat-Voice.apk"
+if [[ "${1:-}" == "--preview" ]]; then
+    # Let users try a differently signed build alongside their existing app.
+    sed -e 's/package="au.org.openchat.voice"/package="au.org.openchat.voice.preview"/' \
+        -e 's/android:name=".MainActivity"/android:name="au.org.openchat.voice.MainActivity"/' \
+        -e 's/android:label="OpenChat Voice"/android:label="OpenChat Preview"/' \
+        "$manifest" > "$scratch/AndroidManifest.xml"
+    manifest="$scratch/AndroidManifest.xml"
+    apk="$output/OpenChat-Preview.apk"
+fi
 sources=()
 while IFS= read -r -d '' source; do sources+=("$source"); done < <(find app/src/main/java -name '*.java' -print0)
 if [[ -n "${ECJ_JAR:-}" ]]; then
@@ -30,7 +41,7 @@ else
 fi
 
 "$tools_dir/aapt2" compile --dir app/src/main/res -o "$scratch/resources.zip"
-"$tools_dir/aapt2" link -I "$platform" --manifest app/src/main/AndroidManifest.xml \
+"$tools_dir/aapt2" link -I "$platform" --manifest "$manifest" \
     -o "$scratch/unsigned.apk" "$scratch/resources.zip"
 (
     cd "$scratch/classes"
@@ -62,7 +73,7 @@ else
 fi
 export OPENCHAT_KEYSTORE_PASSWORD
 "$tools_dir/apksigner" sign --ks "$keystore" --ks-key-alias "${OPENCHAT_KEY_ALIAS:-openchat}" \
-    --ks-pass env:OPENCHAT_KEYSTORE_PASSWORD --out "$output/OpenChat-Voice.apk" "$scratch/aligned.apk"
-"$tools_dir/zipalign" -c 4 "$output/OpenChat-Voice.apk"
-"$tools_dir/apksigner" verify --verbose "$output/OpenChat-Voice.apk"
-printf '%s\n' "$output/OpenChat-Voice.apk"
+    --ks-pass env:OPENCHAT_KEYSTORE_PASSWORD --out "$apk" "$scratch/aligned.apk"
+"$tools_dir/zipalign" -c 4 "$apk"
+"$tools_dir/apksigner" verify --verbose "$apk"
+printf '%s\n' "$apk"

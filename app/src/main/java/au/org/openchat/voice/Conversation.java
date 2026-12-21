@@ -52,7 +52,10 @@ final class Conversation {
     void saveTurn(Prepared prepared, String question, String reply) throws JSONException {
         JSONObject user = message("user", question);
         JSONObject assistant = message("assistant", reply);
-        transcript.put(user).put(assistant);
+        // Attach the capsule to the first turn using it. Metadata never goes to the model.
+        JSONObject visibleUser = prepared.compacted
+                ? message("user", question).put("capsule", prepared.summary) : user;
+        transcript.put(visibleUser).put(assistant);
         if (transcript.length() > KEEP_VISIBLE) {
             transcript = slice(transcript, transcript.length() - KEEP_VISIBLE, transcript.length());
         }
@@ -72,7 +75,7 @@ final class Conversation {
                     .put(message("user", "Summarize the conversation data below.\n" + history));
             try {
                 currentSummary = router.chat(scope, key, config.chatModel, config.chatRoute, older,
-                        false, null).trim();
+                        false, config.temperatureTenths, null).trim();
                 recent = slice(recent, split, recent.length());
             } catch (IOException | JSONException failure) {
                 scope.check();
@@ -91,7 +94,7 @@ final class Conversation {
         }
         append(messages, recent);
         messages.put(message("user", question));
-        return new Prepared(messages, recent, currentSummary);
+        return new Prepared(messages, recent, currentSummary, recent != context);
     }
 
     static JSONObject message(String role, String content) throws JSONException {
@@ -113,7 +116,10 @@ final class Conversation {
         final JSONArray recent;
         final String summary;
 
-        Prepared(JSONArray messages, JSONArray recent, String summary) {
+        final boolean compacted;
+
+        Prepared(JSONArray messages, JSONArray recent, String summary, boolean compacted) {
+            this.compacted = compacted;
             this.messages = messages;
             this.recent = recent;
             this.summary = summary;

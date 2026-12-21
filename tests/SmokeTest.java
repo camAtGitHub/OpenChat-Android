@@ -32,7 +32,13 @@ public final class SmokeTest {
     private static final String MODEL = "fixture/model";
 
     public static void main(String[] args) throws Exception {
-        byte[] wav = Wav.mono16(16000, PCM);
+        Wav recording = new Wav(16000);
+        recording.append(PCM, PCM.length);
+        ByteArrayOutputStream audioBytes = new ByteArrayOutputStream();
+        recording.writeTo(audioBytes);
+        byte[] wav = audioBytes.toByteArray();
+        checkVoiceDetection();
+        checkRecordingBuffer();
         ByteBuffer header = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN);
         check("RIFF".equals(new String(wav, 0, 4, StandardCharsets.US_ASCII)), "RIFF header");
         check(header.getInt(4) == 36 + PCM.length && header.getInt(24) == 16000
@@ -67,13 +73,16 @@ public final class SmokeTest {
         try {
             Router router = new Router("http://127.0.0.1:" + server.getAddress().getPort() + "/api/v1");
             Router.RequestScope scope = new Router.RequestScope();
-            String transcript = router.transcribe(scope, KEY, MODEL, "en", Base64.getEncoder().encodeToString(wav));
+            String transcript = router.transcribe(scope, KEY, MODEL, "en", recording);
             check(transcript.equals("Android microphone test"), "Returns the transcript");
             Config config = new Config(new JSONObject().put("chatModel", MODEL).put("chatRoute", "fixture-host"));
             Conversation conversation = Conversation.empty();
             List<String> received = new ArrayList<>();
             Conversation.Prepared prepared = conversation.prepare(router, scope, config, KEY, transcript, true);
-            String reply = router.chat(scope, KEY, MODEL, "fixture-host", prepared.messages, true, received::add);
+            String reply = router.chat(scope, KEY, MODEL, "fixture-host", prepared.messages, true, config.temperatureTenths, received::add);
+            for (int value : new int[]{0, 7, 20}) {
+                router.chat(scope, KEY, "fixture/temp" + value, "fixture-host", prepared.messages, true, value, null);
+            }
             check(received.equals(Arrays.asList("Hello", " from OpenChat.")), "SSE deltas");
             check(reply.equals("Hello from OpenChat."), "Full streamed reply");
             conversation.saveTurn(prepared, transcript, reply);
@@ -100,14 +109,14 @@ public final class SmokeTest {
             check(router.speechModel(scope, "", MODEL).getString("id").equals(MODEL), "Speech options contract");
 
             try {
-                router.transcribe(scope, KEY, "fixture/unauthorized", "", Base64.getEncoder().encodeToString(wav));
+                router.transcribe(scope, KEY, "fixture/unauthorized", "", recording);
                 throw new AssertionError("Expected HTTP error");
             } catch (IOException expected) {
                 check(expected.getMessage().contains("401") && !expected.getMessage().contains(KEY),
                         "HTTP error and key redaction");
             }
             try {
-                router.chat(scope, KEY, "fixture/interrupted", "", new JSONArray(), true, null);
+                router.chat(scope, KEY, "fixture/interrupted", "", new JSONArray(), true, Config.MODEL_DEFAULT, null);
                 throw new AssertionError("Expected interrupted stream");
             } catch (IOException expected) {
                 check(expected.getMessage().contains("interrupted"), "Incomplete chat stream is rejected");
@@ -233,6 +242,49 @@ public final class SmokeTest {
         }
     }
 
+    private static void checkVoiceDetection() {
+        Config config = Config.parse("{}");
+        check(config.pauseMs == 1300 && config.idleSeconds == 12 && config.limitSeconds == 60
+                && config.sensitivity == 50 && config.textPercent == 100
+                && config.temperatureTenths == Config.MODEL_DEFAULT, "Existing defaults preserved");
+        VoiceDetector detector = new VoiceDetector(16000);
+        check(Math.abs(detector.activation(50) - 322) < 0.01, "Original activation threshold");
+        check(detector.activation(100) < detector.activation(50)
+                && detector.activation(50) < detector.activation(0), "Sensitivity direction");
+        for (int i = 0; i < 100; i++) detector.accept(150, 320, 50);
+        check(!detector.started() && !detector.pauseReached(1000) && detector.noise() > 140,
+                "Ambient sound adjusts noise estimate without starting a pause");
+        for (int i = 0; i < 4; i++) detector.accept(600, 320, 50);
+        check(!detector.started(), "Short transients do not trigger speech");
+        detector.accept(600, 320, 50);
+        detector.accept(350, 320, 50);
+        check(detector.speaking(), "Lower release threshold retains a quiet syllable");
+        detector.accept(0, 16000, 50);
+        check(!detector.speaking() && !detector.pauseReached(1300), "A thinking pause is allowed");
+        detector.accept(700, 1600, 50);
+        check(detector.silentSamples() == 0, "Speech resumes before the deadline");
+        detector.accept(0, 20800, 50);
+        check(detector.pauseReached(1300), "Pause ends at the configured duration");
+        detector.rearm();
+        check(!detector.started(), "Meter rearms between phrases");
+    }
+
+    private static void checkRecordingBuffer() throws IOException {
+        Wav audio = new Wav(48000);
+        byte[] raw = new byte[200000];
+        new java.util.Random(1234).nextBytes(raw);
+        for (int i = 0; i < 140000; i += 2000) {
+            audio.append(Arrays.copyOfRange(raw, i, i + 2000), 2000);
+            audio.retainLast(19200);
+        }
+        audio.append(Arrays.copyOfRange(raw, 140000, raw.length), 60000);
+        audio.trimTail(14400);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        audio.writeTo(out);
+        check(out.size() == audio.byteLength() && Arrays.equals(Arrays.copyOfRange(out.toByteArray(), 44, out.size()),
+                Arrays.copyOfRange(raw, 140000 - 38400, 200000 - 28800)), "Rolling lead-in and trimmed speech");
+    }
+
     private static void checkPreset() {
         JSONObject settings = new JSONObject()
                 .put("chatModel", MODEL).put("chatRoute", "fixture-host").put("systemPrompt", "Act as Cam's coach.")
@@ -240,10 +292,25 @@ public final class SmokeTest {
                 .put("ttsRoute", "voice-provider").put("voice", "Kore").put("instructions", "Speak softly.")
                 .put("audioFormat", "wav").put("pcmRate", 48000).put("pauseMs", 2000).put("speakReplies", false)
                 .put("autoSummarize", false).put("summaryPrompt", "Retain decisions.").put("summaryThreshold", 31)
-                .put("keepRecent", 5);
+                .put("keepRecent", 5).put("temperatureTenths", 7).put("limitSeconds", 300)
+                .put("textPercent", 150).put("idleSeconds", 45).put("sensitivity", 80);
         SettingsPreset restored = SettingsPreset.decode(new SettingsPreset("Coach", settings).encode());
         check("Coach".equals(restored.name), "Preset keeps its name");
-        check(restored.settings.similar(settings), "Preset round-trips all settings");
+        for (String key : Arrays.asList("pauseMs", "limitSeconds", "textPercent", "idleSeconds", "sensitivity")) {
+            check(!restored.settings.has(key), "Preset excludes " + key);
+            settings.remove(key);
+        }
+        check(restored.settings.similar(settings), "Preset round-trips all model and speech settings");
+        JSONObject current = new JSONObject().put("pauseMs", 1300).put("limitSeconds", 90).put("sensitivity", 48)
+                .put("idleSeconds", 29).put("textPercent", 90).put("temperatureTenths", 20);
+        Config loaded = new Config(restored.applyTo(current));
+        check(loaded.temperatureTenths == 7 && loaded.limitSeconds == 90 && loaded.sensitivity == 48
+                && loaded.textPercent == 90 && loaded.idleSeconds == 29, "Loading retains universal settings");
+        JSONObject legacy = new JSONObject(restored.encode());
+        legacy.getJSONObject("settings").put("pauseMs", 4000).remove("temperatureTenths");
+        Config migrated = new Config(SettingsPreset.decode(legacy.toString()).applyTo(current));
+        check(migrated.pauseMs == 1300 && migrated.temperatureTenths == Config.MODEL_DEFAULT,
+                "Old slots ignore embedded pauses and restore model temperature defaults");
         String older = new JSONObject(restored.encode()).put("encryptedKey", "unused-legacy-key").toString();
         check(!new JSONObject(SettingsPreset.decode(older).encode()).has("encryptedKey"),
                 "Presets use the app-wide key and ignore older per-preset keys");
@@ -288,6 +355,14 @@ public final class SmokeTest {
                 && "assistant".equals(compacted.messages.getJSONObject(2).getString("role")),
                 "Odd retention keeps alternating chat roles");
 
+        check(compacted.compacted && !atLimit.compacted, "Only a successful new summary marks the turn");
+        Conversation saved = Conversation.parse(current.encode());
+        saved.saveTurn(compacted, "Next", "Reply");
+        saved = Conversation.parse(saved.encode());
+        check(saved.transcript().getJSONObject(4).getString("capsule").equals(compacted.summary)
+                && "Reply".equals(saved.latestReply()), "Expandable capsule survives reloading");
+        check(!new JSONObject(saved.encode()).getJSONArray("context").toString().contains("capsule"),
+                "Divider metadata stays out of model context");
         settings.put("keepRecent", 0).put("summaryPrompt", "  ");
         Conversation.Prepared summaryOnly = current.prepare(router, scope, new Config(settings), KEY, "Next", false);
         check(summaryOnly.recent.length() == 0 && summaryOnly.summary.equals("Summary of older turns"),
@@ -301,7 +376,7 @@ public final class SmokeTest {
         check(compaction.get() == null && disabled.recent.length() == 4, "Disabled compaction preserves full context");
         settings.put("autoSummarize", true).put("summaryPrompt", "Simulate failed summary");
         Conversation.Prepared failed = current.prepare(router, scope, new Config(settings), KEY, "Next", false);
-        check(failed.recent.length() == 4 && "Earlier context".equals(failed.summary),
+        check(!failed.compacted && failed.recent.length() == 4 && "Earlier context".equals(failed.summary),
                 "Failed compaction preserves older context");
     }
 
@@ -334,6 +409,10 @@ public final class SmokeTest {
                 respond(exchange, 200, "text/event-stream", bytes("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"));
                 return;
             }
+            if (model.startsWith("fixture/temp")) {
+                int expected = Integer.parseInt(model.substring("fixture/temp".length()));
+                check(body.getDouble("temperature") == expected / 10.0, "Explicit temperature reaches the model");
+            } else check(!body.has("temperature"), "Default temperature is omitted");
             check(body.getJSONArray("messages").length() >= 2, "Chat messages");
             check("fixture-host".equals(body.getJSONObject("provider").getJSONArray("only").getString(0)),
                     "Chat route");

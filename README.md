@@ -7,9 +7,19 @@ OpenChat Voice is a native Android port of the attached Python terminal chat. It
 1. Open the signed APK on an Android 8.0 or later phone and follow the installation prompts.
 2. Open **Settings**, paste your [OpenRouter API key](https://openrouter.ai/settings/keys), then tap **Save settings**. **Save and preview** saves the settings and reads a short sample with your chosen speech model.
 3. Tap **Record**, speak, then tap **Send audio**. The transcript appears as your message and goes to the chat model. Allow microphone access when Android prompts.
-4. Use **Hands-free** to let a pause end your turn. It listens again once playback finishes. Tap **End hands-free** to stop. The default wait is 1,300 ms. Adjust it under **Hands-free** in Settings if pauses between phrases get cut off.
+4. Use **Hands-free** to let a pause end your turn. It listens again once playback finishes. Tap **End hands-free** to stop. The default thinking pause is 1.3 seconds.
 
-You can type into the same chat. **Replay reply** regenerates speech for the latest complete reply using the current settings, so it sends another OpenRouter request. **New chat** clears the conversation on this device. The app stops recording when it leaves the foreground and stops listening after about 12 seconds without speech. A recording is limited to 60 seconds.
+You can type into the same chat. **Replay reply** regenerates speech for the latest complete reply using the current settings, so it sends another OpenRouter request. **New chat** clears the conversation on this device. The app stops recording when it leaves the foreground.
+
+## Recording and display
+
+These controls apply across all presets. Tap **Save settings** to apply changes.
+
+- **Recording limit** defaults to one minute for both modes. Choose 30 seconds, 1, 2, 5 or 10 minutes, or **Custom** for 1–900 seconds. The ring shows how much time remains. At the limit, the app sends the audio automatically. Hands-free starts the ring when it detects speech and keeps a short lead-in. Your transcription provider may limit long uploads.
+- **Hands-free** shows a local microphone test when the meter is visible and microphone permission is granted. Tap **Test mic** to grant permission or resume a stopped test. Watch the dot while quiet, then speak normally. Move the sensitivity slider until the white line sits above room noise and below your speaking level. Moving right makes quieter speech easier to detect. The centre uses the original adaptive activation threshold. The test does not store or upload audio.
+- **Thinking pause** sets how long to wait after speech before sending. Adjust in whole seconds from 1 to 30. Reset restores 1.3 seconds. Existing saved pauses carry over.
+- **Listening timeout** stops hands-free without sending if no speech begins within 12 seconds by default. Choose a preset or enter 1–600 seconds.
+- **Text size** adjusts app text from 80% to 150% in 10% steps. At 100% it follows Android’s text size. System menus and dialogs retain their own sizing.
 
 ## Conversation summary
 
@@ -19,11 +29,15 @@ Open **Settings → Conversation summary** to change automatic compaction. The d
 - **Recent messages to keep** defaults to 10. The app sends these messages verbatim after the summary. You can set this to any number from 0 to the threshold.
 - **Summarise older messages automatically** controls future compaction. The selected chat model generates the summary. If a summary request fails, the app uses the existing context for that turn.
 
+A small **Summary** divider marks the first turn using each new capsule. Tap it to read or collapse the full text. Dividers are stored with the visible history and do not count as messages or trigger speech playback.
+
 ## Presets
 
-In **Settings → Presets**, tap **Save to slot**, choose one of the ten slots and give it a name. The preset captures your prompts, models, routes, voice, speech options, compaction and hands-free settings. Saving to an occupied slot lets you change its name and replace its settings.
+In **Settings → Presets**, tap **Save to slot**, choose one of the ten slots and give it a name. The preset captures your prompts, models, routes, voice, speech options, compaction and temperature. Older slots cannot override your current microphone settings. Saving to an occupied slot lets you change its name and replace its settings.
 
 Tap **Load slot** and select a named preset to apply it immediately and return to the current chat. All presets share the app-wide OpenRouter key. To change it, edit the key in Settings and tap **Save settings**. The app encrypts the key with Android Keystore.
+
+Under **Chat → Temperature**, **Model default** leaves temperature out of the request. Tap either adjustment button to start at 1.0, then adjust by 0.1 between 0.0 and 2.0. **Reset** restores the model default. A selected value applies to chat and summary requests.
 
 ## Models and voices
 
@@ -56,9 +70,11 @@ sdkmanager 'platforms;android-35' 'build-tools;35.0.1'
 adb install -r build/OpenChat-Voice.apk
 ```
 
+Run `./build.sh --preview` to produce `build/OpenChat-Preview.apk`. Its separate package lets you try it alongside the original app without touching existing data. Preview has its own chat, settings and API key.
+
 The build script signs with a locally generated key. Keep that key for updates you build yourself. If Android reports a signing mismatch with an earlier APK, copy any messages you need before uninstalling it. The signing key for the separately distributed APK is excluded from this source archive. To use your own key, set `OPENCHAT_KEYSTORE`, `OPENCHAT_KEY_ALIAS` and `OPENCHAT_KEYSTORE_PASSWORD`.
 
-The JVM smoke test uses a local HTTP fixture and covers the WAV header, all three OpenRouter request and response contracts, speech chunking, error handling, configurable compaction and preset serialisation. It needs an [org.json JAR](https://repo.maven.apache.org/maven2/org/json/json/) and a JDK.
+The JVM smoke test uses a local HTTP fixture and covers the WAV header, all three OpenRouter request and response contracts, speech chunking, error handling, temperature, voice detection, recording buffers, summary dividers and preset migration. It needs an [org.json JAR](https://repo.maven.apache.org/maven2/org/json/json/) and a JDK.
 
 ```sh
 JSON_JAR=/path/to/json.jar ./tests/run.sh
