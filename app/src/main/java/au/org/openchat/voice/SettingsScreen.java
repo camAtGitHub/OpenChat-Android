@@ -2,6 +2,7 @@ package au.org.openchat.voice;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -34,6 +35,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class SettingsScreen {
+    static final int METER_PERMISSION = 18;
+    private final CaptureSettings captureSettings;
+    private final BackupControls backups;
+    private boolean foreground = true;
+    private final Ui.Stepper temperature;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int TEXT = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
@@ -51,16 +57,17 @@ final class SettingsScreen {
     private final TextView feedback;
     private final Button saveButton, previewButton, backButton, saveSlotButton, loadSlotButton;
     private final EditText key, chat, chatRoute, stt, language, tts, ttsRoute, voice, instructions,
-            format, pcmRate, pauseMs, prompt, summaryPrompt, summaryThreshold, keepRecent;
+            format, pcmRate, prompt, summaryPrompt, summaryThreshold, keepRecent;
     private final Switch readAloud, autoSummarize;
     private final Router.RequestScope scope = new Router.RequestScope();
     private final Map<Router.Catalog, List<Model>> catalogs = new LinkedHashMap<>();
     private AlertDialog picker;
     private boolean closing, saving, loading;
 
-    SettingsScreen(Activity activity, Ui ui, Router router, ExecutorService workers, AppStore store,
+    SettingsScreen(Activity activity, Ui ui, Router router, ExecutorService workers,
+            ExecutorService microphone, AppStore store,
             Config config, String apiKey, BiConsumer<Config, String> saved, Runnable back,
-            Consumer<String> preview) {
+            Consumer<String> preview, String draft, Consumer<Backup> restored) {
         this.activity = activity;
         this.ui = ui;
         this.router = router;
@@ -92,7 +99,7 @@ final class SettingsScreen {
         loadSlotLayout.leftMargin = ui.dp(8);
         presets.addView(loadSlotButton, loadSlotLayout);
         page.addView(presets, ui.spaced(MATCH, WRAP, 0, 4, 0, 0));
-        help("Save the settings on this screen as a preset. Loading a preset applies it to the current chat.");
+        help("Slots save models, prompts, temperature, summary and speech settings. Recording, hands-free and text size apply across slots.");
 
         section("OpenRouter");
         key = field("API key", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, apiKey);
@@ -107,9 +114,13 @@ final class SettingsScreen {
         prompt.setMinLines(2);
         prompt.setMaxLines(5);
 
+        temperature = ui.new Stepper(page, "Temperature", config.temperatureTenths, 0, 20, 1,
+                Config.MODEL_DEFAULT, n -> n == Config.MODEL_DEFAULT ? "Model default" : n / 10 + "." + n % 10);
+
         section("Conversation summary");
         autoSummarize = new Switch(activity);
         autoSummarize.setText("Summarise older messages automatically");
+        autoSummarize.setTextSize(ui.sp(16));
         autoSummarize.setTextColor(Ui.TEXT);
         autoSummarize.setChecked(config.autoSummarize);
         autoSummarize.setMinHeight(ui.dp(48));
@@ -144,16 +155,25 @@ final class SettingsScreen {
 
         readAloud = new Switch(activity);
         readAloud.setText("Read chat replies aloud");
+        readAloud.setTextSize(ui.sp(16));
         readAloud.setTextColor(Ui.TEXT);
         readAloud.setChecked(config.speakReplies);
         readAloud.setMinHeight(ui.dp(48));
         page.addView(readAloud, ui.spaced(MATCH, WRAP, 0, 8, 0, 0));
         help("Hands-free always speaks replies so you can continue without tapping the screen.");
 
-        section("Hands-free");
-        pauseMs = field("Silence before sending (ms)", "1300", InputType.TYPE_CLASS_NUMBER,
-                Integer.toString(config.pauseMs));
-        help("Increase this if a breath or a short pause cuts off your turn. Manual recording ends when you tap Send audio.");
+        captureSettings = new CaptureSettings(activity, ui, page, microphone, config);
+        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> captureSettings.updateMeter());
+        scroll.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> captureSettings.updateMeter());
+
+        section("Encrypted backup");
+        help("Includes the settings shown here, OpenRouter key, all ten slots, saved chat, summaries and draft. "
+                + "Exporting won’t save your edits on this device.");
+        backups = new BackupControls(activity, ui, page, workers, store, this::setSaving, restored, () -> {
+            JSONObject settings = captureSettings.save(currentSettings());
+            String token = currentKey();
+            return () -> store.snapshot(settings, token, draft);
+        });
 
         feedback = ui.text("", 14, Ui.MUTED);
         feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -173,8 +193,20 @@ final class SettingsScreen {
     View view() { return scroll; }
     boolean saving() { return saving; }
 
+    void documentResult(int requestCode, int resultCode, Intent data) {
+        backups.onResult(requestCode, resultCode, data);
+    }
+
+    void setForeground(boolean active) {
+        foreground = active;
+        captureSettings.setForeground(active && !closing && !saving);
+    }
+    void meterPermissionResult() { captureSettings.permissionResult(); }
+
     void close() {
+        captureSettings.setForeground(false);
         closing = true;
+        backups.close();
         scope.cancel();
         if (picker != null) picker.dismiss();
     }
@@ -394,14 +426,13 @@ final class SettingsScreen {
             throw new IllegalArgumentException("Choose pcm, mp3 or wav for speech.");
         }
         int rate = number(pcmRate, 8000, 96000, "PCM sample rate");
-        int pause = number(pauseMs, 300, 5000, "Hands-free silence");
         int threshold = number(summaryThreshold, 1, Integer.MAX_VALUE, "Message threshold");
         int recent = number(keepRecent, 0, threshold, "Recent messages to keep");
         return new JSONObject().put("chatModel", chatId).put("chatRoute", value(chatRoute))
                 .put("systemPrompt", value(prompt)).put("sttModel", sttId).put("language", languageCode)
                 .put("ttsModel", ttsId).put("ttsRoute", value(ttsRoute)).put("voice", value(voice))
                 .put("instructions", value(instructions)).put("audioFormat", audioFormat)
-                .put("pcmRate", rate).put("pauseMs", pause).put("speakReplies", readAloud.isChecked())
+                .put("pcmRate", rate).put("temperatureTenths", temperature.value).put("speakReplies", readAloud.isChecked())
                 .put("autoSummarize", autoSummarize.isChecked()).put("summaryPrompt", value(summaryPrompt))
                 .put("summaryThreshold", threshold).put("keepRecent", recent);
     }
@@ -415,7 +446,7 @@ final class SettingsScreen {
     private void save(boolean playPreview) {
         if (saving) return;
         try {
-            JSONObject next = currentSettings();
+            JSONObject next = captureSettings.save(currentSettings());
             String token = currentKey();
             if (playPreview && token.isEmpty()) throw new IllegalArgumentException("Add your OpenRouter API key to preview.");
             writeSettings("Saving settings…", "Couldn't save settings.", token, () -> {
@@ -443,10 +474,10 @@ final class SettingsScreen {
     private void loadFromSlot() {
         if (saving) return;
         chooseSlot(false, (slot, preset) -> writeSettings("Loading preset…", "Couldn't load the preset.", "", () -> {
-            store.activatePreset(preset);
+            Config merged = store.activatePreset(preset);
             return () -> {
                 Toast.makeText(activity, "Loaded " + preset.name, Toast.LENGTH_SHORT).show();
-                saved.accept(new Config(preset.settings), activeApiKey);
+                saved.accept(merged, activeApiKey);
             };
         }));
     }
@@ -529,6 +560,8 @@ final class SettingsScreen {
 
     private void setSaving(boolean saving) {
         this.saving = saving;
+        backups.setEnabled(!saving);
+        captureSettings.setForeground(foreground && !closing && !saving);
         backButton.setEnabled(!saving);
         saveButton.setEnabled(!saving);
         previewButton.setEnabled(!saving);
